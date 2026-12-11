@@ -2,6 +2,7 @@
 
 library impl.ecc.ecc_fp;
 
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:pointycastle/api.dart';
@@ -389,10 +390,168 @@ class _WNafPreCompInfo implements PreCompInfo {
   ECPoint? twiceP;
 }
 
-/// Function implementing the WNAF (Window Non-Adjacent Form) multiplication algorithm. Multiplies [p]] by an integer [k] using
-/// the Window NAF method.
-ecc.ECPointBase? _wNafMultiplier(
-    ecc.ECPointBase p, BigInt? k, PreCompInfo? preCompInfo) {
+/// A mutable point in Jacobian coordinates: (X, Y, Z) represents the affine
+/// point (X / Z^2, Y / Z^3) and any triple with Z == 0 represents the point at
+/// infinity.
+///
+/// Used as the accumulator of the multiplication algorithms below, so that a
+/// whole multiplication needs a single modular inversion (when the result is
+/// converted back to affine coordinates) instead of one inversion per point
+/// addition and doubling. All coordinates are kept reduced modulo [q].
+class _JacobianPoint {
+  final ECCurve curve;
+  final BigInt q;
+  final BigInt a;
+  final bool _aIsZero;
+  final bool _aIsMinusThree;
+
+  BigInt x = BigInt.zero;
+  BigInt y = BigInt.one;
+  BigInt z = BigInt.zero;
+
+  /// Creates a point at infinity on [curve].
+  _JacobianPoint(this.curve)
+      : q = curve.q!,
+        a = curve.a!.toBigInteger()!,
+        _aIsZero = curve.a!.toBigInteger()! == BigInt.zero,
+        _aIsMinusThree = curve.a!.toBigInteger()! == curve.q! - BigInt.from(3);
+
+  bool get isInfinity => z.sign == 0;
+
+  /// Replaces this point by twice this point.
+  void twice() {
+    if (z.sign == 0) {
+      return;
+    }
+    if (y.sign == 0) {
+      // A point of order 2: the tangent is vertical.
+      z = BigInt.zero;
+      return;
+    }
+
+    var yy = (y * y) % q;
+    var s = ((x * yy) << 2) % q;
+
+    // m = 3 * X^2 + a * Z^4
+    BigInt m;
+    if (_aIsZero) {
+      m = (x * x * _three) % q;
+    } else {
+      var zz = (z * z) % q;
+      if (_aIsMinusThree) {
+        m = ((x - zz) * (x + zz) * _three) % q;
+      } else {
+        m = (x * x * _three + a * ((zz * zz) % q)) % q;
+      }
+    }
+
+    var x3 = (m * m - (s << 1)) % q;
+    var y3 = (m * (s - x3) - ((yy * yy) << 3)) % q;
+    z = ((y * z) << 1) % q;
+    x = x3;
+    y = y3;
+  }
+
+  /// Adds the affine point ([x2], [y2]), which must not be the point at
+  /// infinity, to this point (mixed addition).
+  void _addAffine(BigInt x2, BigInt y2) {
+    if (z.sign == 0) {
+      x = x2;
+      y = y2;
+      z = BigInt.one;
+      return;
+    }
+
+    var zz = (z * z) % q;
+    var h = (x2 * zz - x) % q;
+    var r = (y2 * ((zz * z) % q) - y) % q;
+
+    if (h.sign == 0) {
+      if (r.sign == 0) {
+        // Both points are the same: the addition formula does not apply.
+        twice();
+      } else {
+        // The points are opposite.
+        z = BigInt.zero;
+      }
+      return;
+    }
+
+    var hh = (h * h) % q;
+    var hhh = (h * hh) % q;
+    var v = (x * hh) % q;
+
+    var x3 = (r * r - hhh - (v << 1)) % q;
+    y = (r * (v - x3) - y * hhh) % q;
+    z = (z * h) % q;
+    x = x3;
+  }
+
+  /// Adds [p] to this point.
+  void add(ECPoint p) {
+    if (!p.isInfinity) {
+      _addAffine(p.x!.toBigInteger()!, p.y!.toBigInteger()!);
+    }
+  }
+
+  /// Subtracts [p] from this point.
+  void subtract(ECPoint p) {
+    if (!p.isInfinity) {
+      var y2 = p.y!.toBigInteger()!;
+      _addAffine(p.x!.toBigInteger()!, y2.sign == 0 ? y2 : q - y2);
+    }
+  }
+
+  /// Adds the digit [digit] of a window NAF times the point whose odd
+  /// multiples 1, 3, 5, ... are in [preComp].
+  void addMultiple(List<ECPoint> preComp, int digit) {
+    if (digit > 0) {
+      add(preComp[(digit - 1) ~/ 2]);
+    } else {
+      subtract(preComp[(-digit - 1) ~/ 2]);
+    }
+  }
+
+  /// Returns this point in affine coordinates.
+  ECPoint toAffine(bool withCompression) => _toAffine(
+      curve, x, y, z, z.sign == 0 ? z : z.modInverse(q), withCompression);
+}
+
+final BigInt _three = BigInt.from(3);
+
+/// Converts the Jacobian point ([x], [y], [z]) to affine coordinates, given
+/// the inverse [zInv] of [z].
+ECPoint _toAffine(ECCurve curve, BigInt x, BigInt y, BigInt z, BigInt zInv,
+    bool withCompression) {
+  if (z.sign == 0) {
+    return curve.infinity!;
+  }
+  var q = curve.q!;
+  var zInv2 = (zInv * zInv) % q;
+  return ECPoint(curve, ECFieldElement(q, (x * zInv2) % q),
+      ECFieldElement(q, (y * ((zInv2 * zInv) % q)) % q), withCompression);
+}
+
+/// Returns the width of the Window NAF to use for a multiplier of [bits] bits,
+/// based on literature values.
+int _wNafWidth(int bits) {
+  if (bits < 13) return 2;
+  if (bits < 41) return 3;
+  if (bits < 121) return 4;
+  if (bits < 337) return 5;
+  if (bits < 897) return 6;
+  if (bits < 2305) return 7;
+  return 8;
+}
+
+/// Returns the odd multiples 1, 3, 5, ..., 2^([width]-1)-1 times [p], which
+/// are the points needed by a Window NAF multiplication of the given [width].
+///
+/// The points are cached in the [PreCompInfo] of [p], such that they are
+/// available for the next multiplication. They are kept in affine coordinates
+/// so that the multiplication can use mixed additions; converting all the
+/// missing ones takes a single modular inversion.
+List<ECPoint> _wNafPreComp(ECPoint p, PreCompInfo? preCompInfo, int width) {
   // Ignore empty PreCompInfo or PreCompInfo of incorrect type
   _WNafPreCompInfo wnafPreCompInfo;
   if (preCompInfo is! _WNafPreCompInfo) {
@@ -401,108 +560,152 @@ ecc.ECPointBase? _wNafMultiplier(
     wnafPreCompInfo = preCompInfo;
   }
 
-  // floor(log2(k))
-  var m = k!.bitLength;
-
-  // width of the Window NAF
-  int width;
-
   // Required length of precomputation array
-  int reqPreCompLen;
+  var reqPreCompLen = 1 << (width - 2);
 
-  // Determine optimal width and corresponding length of precomputation
-  // array based on literature values
-  if (m < 13) {
-    width = 2;
-    reqPreCompLen = 1;
-  } else {
-    if (m < 41) {
-      width = 3;
-      reqPreCompLen = 2;
-    } else {
-      if (m < 121) {
-        width = 4;
-        reqPreCompLen = 4;
-      } else {
-        if (m < 337) {
-          width = 5;
-          reqPreCompLen = 8;
-        } else {
-          if (m < 897) {
-            width = 6;
-            reqPreCompLen = 16;
-          } else {
-            if (m < 2305) {
-              width = 7;
-              reqPreCompLen = 32;
-            } else {
-              width = 8;
-              reqPreCompLen = 127;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // The length of the precomputation array
-  var preCompLen = 1;
-
-  List<ECPoint?>? preComp = wnafPreCompInfo.preComp;
-  var twiceP = wnafPreCompInfo.twiceP;
-
-  // Check if the precomputed ECPoints already exist
-  if (preComp == null) {
-    // Precomputation must be performed from scratch, create an empty
-    // precomputation array of desired length
-    preComp = List<ECPoint>.filled(1, p as ECPoint);
-  } else {
-    // Take the already precomputed ECPoints to start with
-    preCompLen = preComp.length;
-  }
-
-  twiceP ??= p.twice() as ECPoint?;
+  var preComp = wnafPreCompInfo.preComp ?? <ECPoint>[p];
+  var preCompLen = preComp.length;
 
   if (preCompLen < reqPreCompLen) {
-    // Precomputation array must be made bigger, copy existing preComp
-    // array into the larger preComp array
-    var oldPreComp = preComp as List<ECPoint>;
-    preComp = List<ECPoint?>.filled(reqPreCompLen, null, growable: false);
-    preComp.setAll(0, oldPreComp);
+    var curve = p.curve as ECCurve;
+    var q = curve.q!;
+    var acc = _JacobianPoint(curve);
 
-    for (var i = preCompLen; i < reqPreCompLen; i++) {
-      // Compute the ECPoints for the precomputation array.
-      // The values 1, 3, 5, ..., 2^(width-1)-1 times p are
-      // computed
-      preComp[i] = twiceP! + (preComp[i - 1]);
+    var twiceP = wnafPreCompInfo.twiceP;
+    if (twiceP == null) {
+      acc.add(p);
+      acc.twice();
+      twiceP = acc.toAffine(p.isCompressed);
+      wnafPreCompInfo.twiceP = twiceP;
     }
-  }
 
-  // Compute the Window NAF of the desired width
-  var wnaf = _windowNaf(width, k);
-  var l = wnaf.length;
+    // Compute the missing ECPoints in Jacobian coordinates: each one is the
+    // previous one plus twice p.
+    var count = reqPreCompLen - preCompLen;
+    var xs = List<BigInt>.filled(count, BigInt.zero);
+    var ys = List<BigInt>.filled(count, BigInt.zero);
+    var zs = List<BigInt>.filled(count, BigInt.zero);
+    // products[i] is the product of the non zero zs[j] for j <= i
+    var products = List<BigInt>.filled(count, BigInt.one);
+    var product = BigInt.one;
 
-  // Apply the Window NAF to p using the precomputed ECPoint values.
-  var q = p.curve.infinity;
-  for (var i = l - 1; i >= 0; i--) {
-    q = q!.twice();
-
-    if (wnaf[i] != 0) {
-      if (wnaf[i]! > 0) {
-        q = q! + preComp[(wnaf[i]! - 1) ~/ 2];
-      } else {
-        // wnaf[i] < 0
-        q = q! - preComp[(-wnaf[i]! - 1) ~/ 2]!;
+    acc.z = BigInt.zero;
+    acc.add(preComp[preCompLen - 1]);
+    for (var i = 0; i < count; i++) {
+      acc.add(twiceP);
+      xs[i] = acc.x;
+      ys[i] = acc.y;
+      zs[i] = acc.z;
+      if (acc.z.sign != 0) {
+        product = (product * acc.z) % q;
       }
+      products[i] = product;
     }
+
+    // Convert them to affine coordinates, inverting all the z coordinates
+    // with a single modular inversion (Montgomery's trick).
+    var points = List<ECPoint>.filled(count, p);
+    var inverse = product.modInverse(q);
+    for (var i = count - 1; i >= 0; i--) {
+      var zInv = zs[i];
+      if (zInv.sign != 0) {
+        // inverse is the inverse of products[i]
+        zInv = i == 0 ? inverse : (inverse * products[i - 1]) % q;
+        inverse = (inverse * zs[i]) % q;
+      }
+      points[i] = _toAffine(curve, xs[i], ys[i], zs[i], zInv, p.isCompressed);
+    }
+
+    preComp = [...preComp, ...points];
+    wnafPreCompInfo.preComp = preComp;
   }
 
   // Set PreCompInfo in ECPoint, such that it is available for next
   // multiplication.
-  wnafPreCompInfo.preComp = preComp.map((e) => e as ECPoint).toList();
-  wnafPreCompInfo.twiceP = twiceP;
   p.preCompInfo = wnafPreCompInfo;
-  return q;
+  return preComp;
+}
+
+/// Function implementing the WNAF (Window Non-Adjacent Form) multiplication algorithm. Multiplies [p]] by an integer [k] using
+/// the Window NAF method.
+///
+/// The intermediate results are kept in Jacobian coordinates, so only the
+/// final conversion of the result to affine coordinates needs a modular
+/// inversion.
+ecc.ECPointBase? _wNafMultiplier(
+    ecc.ECPointBase p, BigInt? k, PreCompInfo? preCompInfo) {
+  // width of the Window NAF
+  var width = _wNafWidth(k!.bitLength);
+
+  // The values 1, 3, 5, ..., 2^(width-1)-1 times p
+  var preComp = _wNafPreComp(p as ECPoint, preCompInfo, width);
+
+  // Compute the Window NAF of the desired width
+  var wnaf = _windowNaf(width, k);
+
+  // Apply the Window NAF to p using the precomputed ECPoint values.
+  var q = _JacobianPoint(p.curve as ECCurve);
+  for (var i = wnaf.length - 1; i >= 0; i--) {
+    q.twice();
+
+    var digit = wnaf[i]!;
+    if (digit != 0) {
+      q.addMultiple(preComp, digit);
+    }
+  }
+
+  return q.toAffine(p.isCompressed);
+}
+
+/// Computes `p * k + q * l`, where [k] and [l] are not negative.
+///
+/// This is faster than two multiplications followed by an addition, because
+/// the doublings are shared between the two multiplications (Shamir's trick
+/// with interleaved Window NAFs) and are done in Jacobian coordinates. The
+/// result is the same point that `(p * k) + (q * l)` gives.
+ECPoint? sumOfTwoMultiplies(ECPoint p, BigInt k, ECPoint q, BigInt l) {
+  if (p.curve != q.curve) {
+    throw ArgumentError('P and Q must be on same curve');
+  }
+  if (k.sign < 0 || l.sign < 0) {
+    throw ArgumentError('The multiplicator cannot be negative');
+  }
+
+  var noDigits = const <int?>[];
+  var noPoints = const <ECPoint>[];
+
+  var wnafP = noDigits;
+  var preCompP = noPoints;
+  if (k.sign != 0 && !p.isInfinity) {
+    var width = _wNafWidth(k.bitLength);
+    preCompP = _wNafPreComp(p, p.preCompInfo, width);
+    wnafP = _windowNaf(width, k);
+  }
+
+  var wnafQ = noDigits;
+  var preCompQ = noPoints;
+  if (l.sign != 0 && !q.isInfinity) {
+    var width = _wNafWidth(l.bitLength);
+    preCompQ = _wNafPreComp(q, q.preCompInfo, width);
+    wnafQ = _windowNaf(width, l);
+  }
+
+  var r = _JacobianPoint(p.curve as ECCurve);
+  for (var i = max(wnafP.length, wnafQ.length) - 1; i >= 0; i--) {
+    r.twice();
+
+    var digit = i < wnafP.length ? wnafP[i]! : 0;
+    if (digit != 0) {
+      r.addMultiple(preCompP, digit);
+    }
+
+    digit = i < wnafQ.length ? wnafQ[i]! : 0;
+    if (digit != 0) {
+      r.addMultiple(preCompQ, digit);
+    }
+  }
+
+  return r.toAffine(p.isCompressed);
 }
 
 /// Computes the Window NAF (non-adjacent Form) of an integer.

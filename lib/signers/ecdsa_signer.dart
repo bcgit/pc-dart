@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:pointycastle/api.dart';
 import 'package:pointycastle/ecc/api.dart';
+import 'package:pointycastle/ecc/ecc_fp.dart' as fp;
 import 'package:pointycastle/src/registry/registry.dart';
 import 'package:pointycastle/src/utils.dart' as utils;
 
@@ -202,6 +203,12 @@ class ECDSASigner implements Signer {
       }
     }
     */
+
+    // Curves over Fp have a faster implementation (interleaved Window NAFs in
+    // Jacobian coordinates) which gives the same point.
+    if (P is fp.ECPoint && Q is fp.ECPoint) {
+      return fp.sumOfTwoMultiplies(P, a, Q, b);
+    }
 
     return _implShamirsTrick(P, a, Q, b);
   }

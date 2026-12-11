@@ -84,17 +84,15 @@ abstract class ECPointBase implements ECPoint {
   final bool isCompressed;
   final ECMultiplier _multiplier;
 
-  PreCompInfo? _preCompInfo;
+  /// Precomputation data cached by the multiplication algorithm of this
+  /// point, if any.
+  PreCompInfo? preCompInfo;
 
   ECPointBase(this.curve, this.x, this.y, this.isCompressed,
       [this._multiplier = _fpNafMultiplier]);
 
   @override
   bool get isInfinity => x == null && y == null;
-
-  set preCompInfo(PreCompInfo preCompInfo) {
-    _preCompInfo = preCompInfo;
-  }
 
   @override
   bool operator ==(Object other) {
@@ -150,7 +148,7 @@ abstract class ECPointBase implements ECPoint {
       return curve.infinity;
     }
 
-    return _multiplier(this, k, _preCompInfo);
+    return _multiplier(this, k, preCompInfo);
   }
 }
 
