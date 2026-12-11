@@ -4,9 +4,10 @@ import 'dart:typed_data';
 
 import 'package:pointycastle/src/ufixnum.dart';
 import 'package:pointycastle/src/impl/base_digest.dart';
+import 'package:pointycastle/src/impl/memoable_digest.dart';
 
 /// Base implementation of MD4 family style digest
-abstract class MD4FamilyDigest extends BaseDigest {
+abstract class MD4FamilyDigest extends BaseDigest implements MemoableDigest {
   final _byteCount = Register64(0);
 
   final _wordBuffer = Uint8List(4);
@@ -83,6 +84,48 @@ abstract class MD4FamilyDigest extends BaseDigest {
     reset();
 
     return digestSize;
+  }
+
+  @override
+  Object saveState() => _MD4FamilyDigestState(
+      algorithmName,
+      Register64(_byteCount),
+      Uint8List.fromList(_wordBuffer),
+      _wordBufferOffset,
+      List<int>.of(state, growable: false),
+      // Only the first 16 words of the buffer hold pending input: the rest, if
+      // any, is working space of [processBlock].
+      buffer.sublist(0, 16),
+      bufferOffset);
+
+  @override
+  void restoreState(Object state) {
+    if (state is! _MD4FamilyDigestState ||
+        state.algorithmName != algorithmName ||
+        state.state.length != this.state.length) {
+      throw ArgumentError('Not a saved state of a $algorithmName digest');
+    }
+
+    _byteCount.set(state.byteCount);
+
+    // Plain loops: these lists are too short for setRange to pay off.
+    final savedWordBuffer = state.wordBuffer;
+    for (var i = 0; i < savedWordBuffer.length; i++) {
+      _wordBuffer[i] = savedWordBuffer[i];
+    }
+    _wordBufferOffset = state.wordBufferOffset;
+
+    final savedState = state.state;
+    final ownState = this.state;
+    for (var i = 0; i < savedState.length; i++) {
+      ownState[i] = savedState[i];
+    }
+
+    final savedBuffer = state.buffer;
+    for (var i = 0; i < savedBuffer.length; i++) {
+      buffer[i] = savedBuffer[i];
+    }
+    bufferOffset = state.bufferOffset;
   }
 
   /// Process a word (4 bytes) of data stored in [inp], starting at [inpOff].
@@ -187,4 +230,22 @@ abstract class MD4FamilyDigest extends BaseDigest {
       pack32(state[i], out, outOff + i * 4, _endian);
     }
   }
+}
+
+/// Snapshot of the state of a [MD4FamilyDigest].
+class _MD4FamilyDigestState {
+  final String algorithmName;
+
+  final Register64 byteCount;
+
+  final Uint8List wordBuffer;
+  final int wordBufferOffset;
+
+  final List<int> state;
+
+  final List<int> buffer;
+  final int bufferOffset;
+
+  _MD4FamilyDigestState(this.algorithmName, this.byteCount, this.wordBuffer,
+      this.wordBufferOffset, this.state, this.buffer, this.bufferOffset);
 }

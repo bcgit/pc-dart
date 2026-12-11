@@ -3,10 +3,12 @@
 import 'dart:typed_data';
 
 import 'package:pointycastle/src/impl/base_digest.dart';
+import 'package:pointycastle/src/impl/memoable_digest.dart';
 import 'package:pointycastle/src/ufixnum.dart';
 
 /// Base implementation of SHA-2 family algorithms SHA-384 and SHA-512.
-abstract class LongSHA2FamilyDigest extends BaseDigest {
+abstract class LongSHA2FamilyDigest extends BaseDigest
+    implements MemoableDigest {
   static const _BYTE_LENGTH = 128;
 
   static final _maxByteCount1 = Register64(0x1fffffff, 0xffffffff);
@@ -86,6 +88,45 @@ abstract class LongSHA2FamilyDigest extends BaseDigest {
       inpOff++;
       len--;
     }
+  }
+
+  @override
+  Object saveState() => _LongSHA2FamilyDigestState(
+      algorithmName,
+      [h1, h2, h3, h4, h5, h6, h7, h8]
+          .map((h) => Register64(h))
+          .toList(growable: false),
+      Uint8List.fromList(_wordBuffer),
+      _wordBufferOffset,
+      Register64List(_w.length)..setRange(0, _w.length, _w),
+      _wOff,
+      Register64(_byteCount1),
+      Register64(_byteCount2));
+
+  @override
+  void restoreState(Object state) {
+    if (state is! _LongSHA2FamilyDigestState ||
+        state.algorithmName != algorithmName) {
+      throw ArgumentError('Not a saved state of a $algorithmName digest');
+    }
+
+    h1.set(state.h[0]);
+    h2.set(state.h[1]);
+    h3.set(state.h[2]);
+    h4.set(state.h[3]);
+    h5.set(state.h[4]);
+    h6.set(state.h[5]);
+    h7.set(state.h[6]);
+    h8.set(state.h[7]);
+
+    _wordBuffer.setRange(0, _wordBuffer.length, state.wordBuffer);
+    _wordBufferOffset = state.wordBufferOffset;
+
+    _w.setRange(0, _w.length, state.w);
+    _wOff = state.wOff;
+
+    _byteCount1.set(state.byteCount1);
+    _byteCount2.set(state.byteCount2);
   }
 
   void finish() {
@@ -440,4 +481,30 @@ abstract class LongSHA2FamilyDigest extends BaseDigest {
     Register64(0x5fcb6fab, 0x3ad6faec),
     Register64(0x6c44198c, 0x4a475817)
   ];
+}
+
+/// Snapshot of the state of a [LongSHA2FamilyDigest].
+class _LongSHA2FamilyDigestState {
+  final String algorithmName;
+
+  final List<Register64> h;
+
+  final Uint8List wordBuffer;
+  final int wordBufferOffset;
+
+  final Register64List w;
+  final int wOff;
+
+  final Register64 byteCount1;
+  final Register64 byteCount2;
+
+  _LongSHA2FamilyDigestState(
+      this.algorithmName,
+      this.h,
+      this.wordBuffer,
+      this.wordBufferOffset,
+      this.w,
+      this.wOff,
+      this.byteCount1,
+      this.byteCount2);
 }
