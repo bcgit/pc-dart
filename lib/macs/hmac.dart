@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:pointycastle/api.dart';
 import 'package:pointycastle/src/impl/base_mac.dart';
+import 'package:pointycastle/src/impl/memoable_digest.dart';
 import 'package:pointycastle/src/registry/registry.dart';
 
 /// HMAC implementation based on RFC2104
@@ -35,6 +36,12 @@ class HMac extends BaseMac {
   late Uint8List _inputPad;
   late Uint8List _outputBuf;
 
+  /// State of [_digest] after processing the inner and the outer padded key,
+  /// if the digest is able to save its state. They save two of the four
+  /// digest block operations a short message needs.
+  Object? _ipadState;
+  Object? _opadState;
+
   HMac(this._digest, this._blockLength) {
     _digestSize = _digest.digestSize;
     _inputPad = Uint8List(_blockLength);
@@ -57,11 +64,7 @@ class HMac extends BaseMac {
 
   @override
   void reset() {
-    // reset the underlying digest.
-    _digest.reset();
-
-    // reinitialize the digest.
-    _digest.update(_inputPad, 0, _inputPad.length);
+    _startInnerDigest();
   }
 
   @override
@@ -87,7 +90,17 @@ class HMac extends BaseMac {
     _xorPad(_inputPad, _blockLength, _ipad);
     _xorPad(_outputBuf, _blockLength, _opad);
 
-    _digest.update(_inputPad, 0, _inputPad.length);
+    final Object digest = _digest;
+    if (digest is MemoableDigest) {
+      _digest.update(_outputBuf, 0, _blockLength);
+      _opadState = digest.saveState();
+
+      _digest.reset();
+      _digest.update(_inputPad, 0, _inputPad.length);
+      _ipadState = digest.saveState();
+    } else {
+      _digest.update(_inputPad, 0, _inputPad.length);
+    }
   }
 
   @override
@@ -103,13 +116,35 @@ class HMac extends BaseMac {
   @override
   int doFinal(Uint8List out, int outOff) {
     _digest.doFinal(_outputBuf, _blockLength);
-    _digest.update(_outputBuf, 0, _outputBuf.length);
+
+    final opadState = _opadState;
+    if (opadState != null) {
+      (_digest as MemoableDigest).restoreState(opadState);
+      _digest.update(_outputBuf, _blockLength, _digestSize);
+    } else {
+      _digest.update(_outputBuf, 0, _outputBuf.length);
+    }
 
     var len = _digest.doFinal(out, outOff);
     _outputBuf.fillRange(_blockLength, _outputBuf.length, 0);
-    _digest.update(_inputPad, 0, _inputPad.length);
+    _startInnerDigest();
 
     return len;
+  }
+
+  /// Puts the digest in the state it has after processing the inner padded
+  /// key.
+  void _startInnerDigest() {
+    final ipadState = _ipadState;
+    if (ipadState != null) {
+      (_digest as MemoableDigest).restoreState(ipadState);
+    } else {
+      // reset the underlying digest.
+      _digest.reset();
+
+      // reinitialize the digest.
+      _digest.update(_inputPad, 0, _inputPad.length);
+    }
   }
 
   void _xorPad(Uint8List pad, int len, int n) {
