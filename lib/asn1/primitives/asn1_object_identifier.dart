@@ -150,31 +150,34 @@ class ASN1ObjectIdentifier extends ASN1Object {
       throw UnsupportedAsn1EncodingRuleException(encodingRule);
     }
     var oi = <int>[];
-    oi.add(objectIdentifier![0] * 40 + objectIdentifier![1]);
+    _encodeSubIdentifier(oi, objectIdentifier![0] * 40 + objectIdentifier![1]);
 
     for (var ci = 2; ci < objectIdentifier!.length; ci++) {
-      var position = oi.length;
-      var v = objectIdentifier![ci];
-      assert(v >= 0);
-
-      var first = true;
-      do {
-        var remainder = v & 127;
-        v = v >> 7;
-        if (first) {
-          first = false;
-        } else {
-          remainder |= 0x80;
-        }
-
-        oi.insert(position, remainder);
-      } while (v > 0);
+      _encodeSubIdentifier(oi, objectIdentifier![ci]);
     }
 
     valueBytes = Uint8List.fromList(oi);
     valueByteLength = oi.length;
 
     return super.encode();
+  }
+
+  static void _encodeSubIdentifier(List<int> out, int value) {
+    assert(value >= 0);
+    var position = out.length;
+    var v = value;
+    var first = true;
+    do {
+      var remainder = v % 128;
+      v = v ~/ 128;
+      if (first) {
+        first = false;
+      } else {
+        remainder |= 0x80;
+      }
+
+      out.insert(position, remainder);
+    } while (v > 0);
   }
 
   @override
